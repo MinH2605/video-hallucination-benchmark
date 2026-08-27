@@ -430,6 +430,240 @@ class LlavaOVAdapter(ModelAdapter):
     def is_eos(self, token_id: int) -> bool:
         return token_id == getattr(self.processor.tokenizer, "eos_token_id", None)
 
+    def _get_vision_module(self):
+        """Resolve the vision encoder sub-module for hook registration."""
+        return (
+            getattr(self.model, "vision_tower", None)
+            or getattr(self.model, "visual", None)
+            or getattr(getattr(self.model, "model", None), "vision_tower", None)
+            or getattr(getattr(self.model, "model", None), "visual", None)
+        )
+
+    def _compute_dino_patch_saliency(
+        self, video_frames, T, P, checkpoint, device="cpu",
+    ):
+        """Compute [T, P] foreground saliency from DINO patch norms."""
+        from PIL import Image
+
+        n_frames = len(video_frames)
+        proc, dino = self._ensure_dino_loaded(checkpoint, device=device)
+        images = [Image.fromarray(np.asarray(f, dtype=np.uint8)) for f in video_frames]
+        dino_inp = proc(images=images, return_tensors="pt")
+        dino_dev = next(dino.parameters()).device
+        dino_inp = {k: v.to(dino_dev) if hasattr(v, "to") else v for k, v in dino_inp.items()}
+
+        with self.torch.inference_mode():
+            out = dino(**dino_inp, output_hidden_states=True, return_dict=True)
+
+        scores = out.last_hidden_state[:, 1:, :].float().norm(dim=-1)
+        scores = scores / (scores.max(dim=1, keepdim=True).values + 1e-6)
+        dino_P = scores.shape[1]
+
+        if dino_P != P:
+            scores = self.torch.nn.functional.interpolate(
+                scores.unsqueeze(1), size=P, mode="linear", align_corners=False,
+            ).squeeze(1)
+
+        if n_frames == T:
+            fg = scores
+        elif n_frames < T:
+            idx = np.rint(np.linspace(0, n_frames - 1, T)).astype(int)
+            fg = scores[idx]
+        else:
+            fg = self.torch.zeros(T, P, device=scores.device, dtype=scores.dtype)
+            for t in range(T):
+                lo = t * n_frames // T
+                hi = max(lo + 1, (t + 1) * n_frames // T)
+                fg[t] = scores[lo:hi].mean(0)
+
+        return fg.to(self.device)
+
+    def generate_positive_feature(self, video_frames, prompt, generation_config, config):
+        """Full text generation with positive visual-feature enhancement.
+
+        For LLaVA-OV, hooks into the multi_modal_projector (like DINO-HEAL)
+        because the projector output is flat [total_patches, D].
+        """
+        alpha = float(config.get("alpha", 0.4))
+        alpha_s = float(config.get("alpha_s", 0.4))
+        beta = float(config.get("beta", 0.4))
+        dino_ckpt = config.get("dino_checkpoint", "facebook/dinov2-large")
+        dino_dev = str(config.get("dino_device", "cpu"))
+
+        # ── prepare inputs ──
+        inputs, prompt_length = self._build_inputs(video_frames, prompt)
+
+        # ── determine grid via get_image_features (same as dino_heal) ──
+        with self.torch.inference_mode():
+            image_outputs = self.model.get_image_features(
+                pixel_values=inputs["pixel_values"],
+                image_sizes=inputs.get("image_sizes"),
+                batch_num_images=inputs.get("batch_num_images"),
+            )
+        image_features = self._extract_image_features(image_outputs)
+        total_tokens = int(image_features.shape[0])
+        n_frames = len(video_frames)
+        P = max(total_tokens // max(n_frames, 1), 1)
+        T = n_frames
+
+        # ── compute DINO foreground saliency ──
+        diagnostics: dict = {"dino_loaded": False}
+        try:
+            fg = self._compute_dino_patch_saliency(video_frames, T, P, dino_ckpt, dino_dev)
+            diagnostics["dino_loaded"] = True
+        except Exception as exc:
+            fg = self.torch.ones(T, P, device=self.device, dtype=self.torch.float32)
+            diagnostics["dino_fallback"] = repr(exc)
+
+        persist = fg.mean(0, keepdim=True).expand(T, P)
+        holder: dict = {"applied": False}
+
+        # ── projector hook ──
+        def projector_hook(mod, inp, out):
+            f = out.float()
+            if f.dim() == 3:
+                orig_shape = f.shape
+                f = f.reshape(-1, f.shape[-1])
+            else:
+                orig_shape = None
+
+            n_vis, D = f.shape
+            if n_vis != T * P:
+                return out
+
+            V = f.view(T, P, D)
+            S = alpha * fg + alpha_s * persist
+            Vp = V * (1.0 + S.unsqueeze(-1))
+
+            e = self.torch.zeros_like(V)
+            e[1:] = V[1:] - V[:-1]
+            e = e * fg.unsqueeze(-1)
+            e = e / (e.norm(-1, keepdim=True) + 1e-6) * V.norm(-1, keepdim=True)
+            Vp = Vp + beta * e
+
+            holder["delta"] = ((Vp - V).norm(-1) / (V.norm(-1) + 1e-6)).mean().item()
+            holder["applied"] = True
+
+            result = Vp.view(n_vis, D).to(out.dtype)
+            if orig_shape is not None:
+                result = result.view(orig_shape)
+            return result
+
+        projector = getattr(getattr(self.model, "model", None), "multi_modal_projector", None)
+        handle = projector.register_forward_hook(projector_hook) if projector else None
+        try:
+            with self.torch.inference_mode():
+                output_ids = self.model.generate(
+                    **inputs,
+                    max_new_tokens=generation_config.max_new_tokens,
+                    do_sample=False, temperature=None, num_beams=1,
+                    use_cache=True,
+                )
+        finally:
+            if handle:
+                handle.remove()
+
+        generated_ids = output_ids[:, prompt_length:]
+        answer = self.processor.batch_decode(
+            generated_ids, skip_special_tokens=True,
+        )[0].strip()
+
+        diagnostics.update({
+            "positive_feature_applied": holder["applied"],
+            "positive_feature_delta": holder.get("delta"),
+            "total_visual_tokens": total_tokens,
+            "grid_T": T, "grid_P": P,
+            "alpha": alpha, "alpha_s": alpha_s, "beta": beta,
+        })
+        return answer, diagnostics
+
+    def forward_positive_feature(
+        self,
+        video_frames,
+        prompt: str,
+        foreground_ref: dict,
+        alpha: float = 0.4,
+        alpha_s: float = 0.4,
+        beta: float = 0.4,
+        use_evidence: bool = True,
+    ) -> dict:
+        """Forward pass with positive visual-feature enhancement via vision encoder hook.
+
+        Hooks into the vision encoder output to apply:
+        1. Spatial scaling: V' = V * (1 + alpha*fg + alpha_s*persist)
+        2. Directed motion evidence: V' += beta * norm_stabilized_diff
+        """
+        T, Ht, Wt = foreground_ref["grid"]
+        P = Ht * Wt
+        fg = foreground_ref["fg"].to(self.device).float()   # [T, P]
+        persist = fg.mean(0, keepdim=True).expand(T, P)      # [T, P]
+        holder = {}
+        handles = []
+
+        def feat_hook(mod, inp, out):
+            # Step 1: extract the feature tensor
+            if hasattr(out, "pooler_output"):
+                Fv = out.pooler_output
+            elif hasattr(out, "last_hidden_state"):
+                Fv = out.last_hidden_state
+            elif isinstance(out, tuple):
+                Fv = out[0]
+            else:
+                Fv = out
+
+            sq = (Fv.dim() == 3)
+            f = (Fv[0] if sq else Fv).float()
+            n_vis, D = f.shape
+            assert n_vis == T * P, f"n_vis {n_vis} != T*P {T * P}"
+            V = f.view(T, P, D)
+
+            # Spatial: scale by saliency (fg + persist)
+            S = alpha * fg + alpha_s * persist
+            Vp = V * (1.0 + S.unsqueeze(-1))
+
+            # Directed: add motion evidence
+            e = self.torch.zeros_like(V)
+            e[1:] = V[1:] - V[:-1]
+            e = e * fg.unsqueeze(-1)
+            e = e / (e.norm(-1, keepdim=True) + 1e-6) * V.norm(-1, keepdim=True)
+            Vp = Vp + beta * e
+
+            holder["delta"] = ((Vp - V).norm(-1) / (V.norm(-1) + 1e-6)).mean().item()
+
+            # Step 2: return in original format
+            o = Vp.view(n_vis, D).to(Fv.dtype)
+            result = o.unsqueeze(0) if sq else o
+            if hasattr(out, "pooler_output"):
+                out.pooler_output = result
+                return out
+            elif hasattr(out, "last_hidden_state"):
+                out.last_hidden_state = result
+                return out
+            elif isinstance(out, tuple):
+                return (result,) + out[1:]
+            else:
+                return result
+
+        try:
+            inputs, _ = self._build_inputs(video_frames, prompt)
+
+            if use_evidence:
+                vision_module = self._get_vision_module()
+                if vision_module is not None:
+                    handles.append(vision_module.register_forward_hook(feat_hook))
+
+            with self.torch.inference_mode():
+                logits = self.model(**inputs, use_cache=False).logits[0, -1].float().cpu()
+        finally:
+            for h in handles:
+                h.remove()
+
+        return {"logits": logits, "delta": holder.get("delta")}
+
+    @property
+    def supports_positive_feature_hooks(self) -> bool:
+        return True
+
     @property
     def supports_step_logits(self) -> bool:
         return True
